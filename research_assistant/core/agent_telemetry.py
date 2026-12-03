@@ -100,7 +100,7 @@ def summarize_qa_trace(trace):
             continue
         item = {"stage": step.get("stage"), "round": step.get("round"),
                 "elapsed_ms": step.get("elapsed_ms")}
-        for key in ("candidates", "selected", "draft_claims", "accepted",
+        for key in ("candidates", "selected", "draft_claims", "grounded_claims", "accepted",
                     "question_relevant", "reused", "new_selected", "rotated", "filtered",
                     "sufficient", "status", "supporting_ids"):
             if key in step:
@@ -109,7 +109,7 @@ def summarize_qa_trace(trace):
             item["searches"] = [{k: s[k] for k in ("candidates", "elapsed_ms") if k in s}
                                  for s in step["searches"]]
         if "rerank" in step:
-            item["rerank"] = {k: step["rerank"][k] for k in ("status", "candidates", "elapsed_ms")
+            item["rerank"] = {k: step["rerank"][k] for k in ("status", "candidates", "elapsed_ms", "reused")
                               if k in step["rerank"]}
         stages.append(item)
     calls = []
@@ -137,6 +137,7 @@ def summarize_qa_trace(trace):
         "retrieval_calls": trace.get("retrieval_calls", 0),
         "rewrite_rounds": trace.get("rewrite_rounds", 0),
         "correction_rounds": trace.get("correction_rounds", 0),
+        "returned_review_round": trace.get("returned_review_round"),
         "algorithm": trace.get("algorithm"),
         "selection": trace.get("selection"),
         "sufficiency_gate": trace.get("sufficiency_gate"),

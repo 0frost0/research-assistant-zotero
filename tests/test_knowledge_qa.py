@@ -76,6 +76,43 @@ class EvidenceQATests(unittest.IsolatedAsyncioTestCase):
         self.model = ScriptedModel(answers, **kw)
         return EvidenceQA(self.service, self.model, configured=lambda: True)
 
+    async def test_correction_on_same_evidence_keeps_only_reviewed_partial(self):
+        def first(payload):
+            return {**answer(payload), "gaps": ["Unknown follow-up period"], "followup_query": self.data["query"]}
+
+        def bad_quote(payload):
+            draft = answer(payload)
+            draft["claims"][0]["citations"][0]["quote"] = "Unrelated quotation"
+            return draft
+
+        ranked = ([hit()], {"status": "succeeded", "elapsed_ms": 11, "candidates": 1})
+        with patch("research_assistant.knowledge.qa.rerank_candidates", new_callable=AsyncMock,
+                   return_value=ranked) as rerank:
+            result = await self.qa([first, SUPPORT, bad_quote]).ask(self.data)
+        self.assertEqual(rerank.await_count, 1)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["gaps"], ["Unknown follow-up period"])
+        self.assertEqual(result["claims"][0]["citations"][0]["support_quote"], hit()["quote"])
+        self.assertEqual(result["trace"]["returned_review_round"], 1)
+        self.assertTrue(result["trace"]["steps"][2]["rerank"]["reused"])
+        self.assertEqual(result["trace"]["steps"][-1]["grounded_claims"], 0)
+
+    async def test_corrected_evidence_or_semantic_rejection_cannot_restore_first_round(self):
+        for changed_pool in (False, True):
+            with self.subTest(changed_pool=changed_pool):
+                followup = "different query" if changed_pool else self.data["query"]
+                def first(payload):
+                    return {**answer(payload), "gaps": ["Unknown follow-up period"], "followup_query": followup}
+                retry = {"claims": [{"text": "unsupported", "citations": [
+                    {"evidence_id": "missing", "quote": "unknown quotation"}]}]} if changed_pool else answer
+                replies = [first, SUPPORT, retry] if changed_pool else [first, SUPPORT, retry, REJECT]
+                with patch("research_assistant.knowledge.qa.rerank_candidates", new_callable=AsyncMock,
+                           side_effect=lambda pool, *args, **kw: (pool, {"status": "succeeded"})) as rerank:
+                    result = await self.qa(replies, rounds=[[hit()], [hit(source_id="other.pdf")]]).ask(self.data)
+                self.assertEqual(rerank.await_count, 2 if changed_pool else 1)
+                self.assertEqual(result["status"], "no_evidence")
+                self.assertFalse(result["claims"])
+
     async def test_supported_answer_real_quote_and_usage(self):
         result = await self.qa([answer, SUPPORT]).ask(self.data)
         self.assertEqual(result["status"], "answered")

@@ -2,6 +2,7 @@ package qa
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 
@@ -30,6 +31,9 @@ func (r *run) original(data, snapshot Object, ids []string, config Object) (Obje
 	r.trace["conversation_context_used"] = len(conversation) > 0
 	searched, used := map[string]bool{}, map[string]bool{}
 	rotate := false
+	var cachedRanking []Object
+	var partialClaims []Object
+	var partialGaps, partialEvidence []string
 	rounds := 1
 	if strategy == "adaptive" {
 		rounds = 2
@@ -41,6 +45,7 @@ func (r *run) original(data, snapshot Object, ids []string, config Object) (Obje
 				queries = append(queries, focused)
 			}
 		}
+		searchCount := len(searched)
 		for _, searchQuery := range queries {
 			if searched[norm(searchQuery)] {
 				continue
@@ -62,8 +67,14 @@ func (r *run) original(data, snapshot Object, ids []string, config Object) (Obje
 			}
 		}
 		rerank := "disabled"
-		if algorithm == "hybrid_rerank" {
+		reuseRanking := cachedRanking != nil && !rotate && len(searched) == searchCount
+		if reuseRanking {
+			ranking, rerank = cachedRanking, "succeeded"
+		} else if algorithm == "hybrid_rerank" {
 			ranking, rerank = r.engine.rerank(r.ctx, r.question, ranking, store.String(embedding["api_key"]))
+			if rerank == "succeeded" && !rotate {
+				cachedRanking = ranking
+			}
 			if rerank != "succeeded" && rerank != "empty" {
 				warnings = append(warnings, "精排不可用，保留原始召回排序。")
 			}
@@ -75,7 +86,7 @@ func (r *run) original(data, snapshot Object, ids []string, config Object) (Obje
 		for _, hit := range evidence {
 			used[candidateKey(hit)] = true
 		}
-		r.trace["steps"] = append(r.trace["steps"].([]Object), Object{"stage": "retrieve", "round": round + 1, "candidates": len(pool), "selected": len(evidence), "rerank": Object{"status": rerank}, "rotated": rotate})
+		r.trace["steps"] = append(r.trace["steps"].([]Object), Object{"stage": "retrieve", "round": round + 1, "candidates": len(pool), "selected": len(evidence), "rerank": Object{"status": rerank, "reused": reuseRanking}, "rotated": rotate})
 		if store.String(llm["api_key"]) == "" || store.String(llm["model"]) == "" {
 			status = "model_unavailable"
 			break
@@ -149,7 +160,17 @@ func (r *run) original(data, snapshot Object, ids []string, config Object) (Obje
 				status = "partial"
 			}
 		}
-		r.trace["steps"] = append(r.trace["steps"].([]Object), Object{"stage": "answer_review", "round": round + 1, "draft_claims": len(array(draft["claims"])), "accepted": len(accepted), "question_relevant": relevant})
+		r.trace["steps"] = append(r.trace["steps"].([]Object), Object{"stage": "answer_review", "round": round + 1, "draft_claims": len(array(draft["claims"])), "grounded_claims": len(candidates), "accepted": len(accepted), "question_relevant": relevant})
+		evidenceIDs := make([]string, 0, len(evidence))
+		for _, item := range evidence {
+			evidenceIDs = append(evidenceIDs, store.String(item["evidence_id"]))
+		}
+		if len(partialClaims) > 0 && len(array(draft["claims"])) > 0 && len(candidates) == 0 && slices.Equal(partialEvidence, evidenceIDs) {
+			status, accepted, gaps = "partial", partialClaims, partialGaps
+			r.trace["returned_review_round"] = 1
+			warnings = append(warnings, "补正稿的引文未通过逐字校验，已保留首轮通过复核的部分结论。")
+			break
+		}
 		rotate = len(array(draft["claims"])) == 0 || len(candidates) > 0 && len(accepted) == 0
 		canRotate := false
 		for _, p := range pool {
@@ -161,6 +182,9 @@ func (r *run) original(data, snapshot Object, ids []string, config Object) (Obje
 			break
 		}
 		bump(r.trace, "correction_rounds", 1)
+		if status == "partial" {
+			partialClaims, partialGaps, partialEvidence = accepted, gaps, evidenceIDs
+		}
 		if strings.TrimSpace(next) != "" && norm(next) != norm(query) {
 			query = strings.TrimSpace(next)
 			bump(r.trace, "rewrite_rounds", 1)

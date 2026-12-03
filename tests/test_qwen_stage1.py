@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 from benchmarks.evaluate_qwen_stage1 import (clone_snapshot, classify_retrieval_warning,
     metrics, paired_case, summarize, valid_pair, paired_interval, validate_qwen_retrieval)
 from benchmarks.build_qwen_stage1_library_set import SPECS, extract_anchor
+from benchmarks.evaluate_zotero_anchor_flow import summarize_answer, summarize_cases
 from benchmarks.run_retrieval_ablation import run as ablation
 from research_assistant.knowledge.qa import EvidenceQA
 from research_assistant.knowledge.store import KnowledgeStore
@@ -38,6 +39,25 @@ class Client:
 
 
 class Stage1Tests(unittest.IsolatedAsyncioTestCase):
+    async def test_final_cited_passage_and_exact_excerpt_are_scored_separately(self):
+        gold = case()["expected"]
+        cite = {**passage("a", "anchor and other text"), "support_quote": "other text"}
+        result = {"status": "partial", "question": "example", "claims": [{"citations": [cite]}],
+                  "gaps": ["missing detail"], "warnings": [],
+                  "trace": {"steps": [], "elapsed_ms": 5, "model_calls": 2}}
+        row = summarize_answer(result, gold, [])
+        self.assertEqual(row["cited_passage_ranks"], [1])
+        self.assertEqual(row["cited_excerpt_ranks"], [None])
+        row.update(scored=True, anchors=1, rounds=[
+            {"pool_ranks": [2], "selected_ranks": [None]},
+            {"pool_ranks": [9], "selected_ranks": [3]}])
+        summary = summarize_cases([row, {**row, "scored": False}, {**row, "status": "timeout"}])
+        self.assertEqual(summary["positive_cases"], 2)
+        self.assertEqual(summary["completed_positive_cases"], 1)
+        self.assertEqual(summary["anchors_in_completed_cases"], 1)
+        self.assertEqual(summary["anchor_counts"], dict(in_pool=1, selected=1, in_cited_passage=1, in_cited_excerpt=0))
+        self.assertEqual(summary["unscored_cases"], 1)
+
     async def test_pair_keeps_identical_pool_and_exposes_regression(self):
         pool = [passage('a', 'anchor original'), passage('b', 'distractor')]
         original = deepcopy(pool)

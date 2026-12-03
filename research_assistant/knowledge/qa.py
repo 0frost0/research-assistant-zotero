@@ -409,10 +409,11 @@ class EvidenceQA:
     TIMEOUT = 180
     CALL_TIMEOUT = 45
 
-    def __init__(self, service, caller=None, configured=None):
+    def __init__(self, service, caller=None, configured=None, *, observe_selection=None):
         self.service, self.store = service, service.store
         self.caller = caller or ModelCaller()
         self.configured = configured or model_configured
+        self.observe_selection = observe_selection
         self.lock = asyncio.Lock()
 
     async def ask(self, data):
@@ -447,6 +448,8 @@ class EvidenceQA:
             status, feedback = "no_evidence", []
             trace["correction_rounds"] = 0
             pool, searched, used = [], set(), set()
+            cached_rerank = None
+            reviewed_partial = None
             rotate_candidates = False
             active_stage = "retrieve"
             selector = select_multimodal_candidates if multimodal else select_candidates
@@ -545,8 +548,17 @@ class EvidenceQA:
                     remaining = self.TIMEOUT - (time.monotonic() - start)
                     if remaining <= 0:
                         raise TimeoutError()
-                    ranking_pool, rerank = await rerank_candidates(ranking_pool, question,
-                        enabled=algorithm in {"hybrid_rerank", "hybrid_set"}, timeout=min(20, remaining))
+                    # merge_candidates and rotation produce new lists. Only the
+                    # unchanged input in this ask can reuse a successful ranking.
+                    if cached_rerank is not None and cached_rerank[0] is ranking_pool:
+                        _, ranking_pool, details = cached_rerank
+                        rerank = {**details, "reused": True, "elapsed_ms": 0}
+                    else:
+                        rank_input = ranking_pool
+                        ranking_pool, rerank = await rerank_candidates(rank_input, question,
+                            enabled=algorithm in {"hybrid_rerank", "hybrid_set"}, timeout=min(20, remaining))
+                        if rerank["status"] == "succeeded":
+                            cached_rerank = (rank_input, ranking_pool, rerank)
                     if rerank["status"] in {"fallback", "not_configured"}:
                         warnings.append("精排服务未配置或不可用，已保留召回排序；本次不计为已完成模型精排。")
                     if rotate_candidates:
@@ -558,6 +570,8 @@ class EvidenceQA:
                         evidence = selector(ranking_pool, strategy, question=question,
                                                      selection_mode=selection_mode)
                     new_selected = sum(candidate_key(hit) not in used for hit in evidence)
+                    if self.observe_selection is not None:
+                        self.observe_selection(pool, ranking_pool, evidence)
                     used.update(candidate_key(hit) for hit in evidence)
                     trace["steps"].append({"stage": "retrieve", "reused": not searches, "round": round_index + 1,
                                             "query": query, "searches": searches, "candidates": len(pool),
@@ -679,13 +693,24 @@ class EvidenceQA:
                         if len(accepted) < len(candidates):
                             gaps = gaps + ["部分结论未通过支持性复核，已隐藏；现有证据不足以支持完整回答。"]
                     trace["steps"].append({"stage": "answer_review", "round": round_index + 1,
-                                           "draft_claims": len(draft.claims), "accepted": len(accepted),
+                                           "draft_claims": len(draft.claims), "grounded_claims": len(candidates),
+                                           "accepted": len(accepted),
                                            "question_relevant": review.question_relevant if candidates else None,
                                            "elapsed_ms": round((time.monotonic() - stage) * 1000)})
                     if len(candidates) != len(draft.claims):
                         gaps = gaps + ["部分引文无效。"]
                         feedback.append({"problem": "引用ID或逐字摘录无法匹配，请修正或删除该结论"})
                     status = "answered" if accepted and not gaps else "partial" if accepted else "no_evidence"
+                    # A malformed citation in a retry cannot invalidate claims
+                    # already verified against the exact same evidence.
+                    evidence_ids = [item["evidence_id"] for item in evidence]
+                    if (reviewed_partial is not None and draft.claims and not candidates
+                            and evidence_ids == reviewed_partial[2]):
+                        accepted, gaps, _ = reviewed_partial
+                        status = "partial"
+                        trace["returned_review_round"] = 1
+                        warnings.append("补正稿的引文未通过逐字校验，已保留首轮通过复核的部分结论。")
+                        break
                     # Empty drafts and scope rejections need different evidence,
                     # while bad quotations can be corrected against the same batch.
                     rotate_candidates = not draft.claims or (bool(candidates) and not accepted)
@@ -695,6 +720,8 @@ class EvidenceQA:
                             round_index == 1 or strategy != "adaptive"):
                         break
                     trace["correction_rounds"] += 1
+                    if status == "partial":
+                        reviewed_partial = (accepted, gaps, evidence_ids)
                     if next_query.strip() and normalized(next_query) != normalized(query):
                         query = next_query.strip()
                         trace["rewrite_rounds"] += 1

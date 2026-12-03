@@ -3,6 +3,9 @@ package qa
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/0frost0/research-assistant-zotero/backend/internal/store"
@@ -13,6 +16,44 @@ type fakeWorker struct {
 	roles    []string
 	pool     []Object
 	searches int
+}
+
+func TestInvalidRetryQuoteKeepsReviewedPartialAndReusesRanking(t *testing.T) {
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.DB.Close()
+	ctx := context.Background()
+	b, err := s.Create(ctx, Object{"connection": "fixture", "library": "user:0", "collection": "A", "name": "A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hit := Object{"kind": "original", "source_id": "paper.pdf", "revision": 1, "page": 1, "quote": "143M parameters"}
+	id := selectEvidence([]Object{hit}, false, false)[0]["evidence_id"]
+	claim := func(quote string) []Object {
+		return []Object{{"text": "143M", "citations": []Object{{"evidence_id": id, "quote": quote}}}}
+	}
+	f := &fakeWorker{pool: []Object{hit}, values: []Object{
+		{"claims": claim("143M parameters"), "followup_query": "parameters?", "gaps": []string{"unclear"}},
+		{"question_relevant": true, "verdicts": []Object{{"claim_index": 0, "supported": true, "reason": "supported"}}},
+		{"claims": claim("999M invented")},
+	}}
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		requests.Add(1)
+		json.NewEncoder(w).Encode(Object{"model": "Qwen/Qwen3-Reranker-0.6B", "revision": "e61197ed45024b0ed8a2d74b80b4d909f1255473", "scores": []float64{0.9}})
+	}))
+	defer server.Close()
+	engine := &Engine{Store: s, Worker: f, Reranker: server.URL}
+	result, err := engine.Ask(ctx, "fixture", Object{"query": "parameters?", "kb_ids": []string{store.String(b["id"])}},
+		Object{"llm": Object{"model": "test", "api_key": "test"}, "embedding": Object{"api_key": "test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 || len(f.roles) != 3 || result["status"] != "partial" || len(array(result["claims"])) != 1 {
+		t.Fatal(result, f.roles, requests.Load())
+	}
 }
 
 func (f *fakeWorker) Search(context.Context, string, Object) (Object, error) {
