@@ -37,6 +37,14 @@ def definition_terms(question):
 
 
 def definition_query(question):
+    # The original Chinese query is searched separately. A glossary match
+    # lets the second dense query express the same intent in the papers' language.
+    subject = definition_subject(question)
+    english = QUERY_ALIASES.get(subject)
+    if english:
+        if english.endswith(" hf"):
+            english = english.removesuffix(" hf") + " (HF)"
+        return f"How is {english} defined?"
     terms = definition_terms(question)
     return " ".join(terms) + " definition 定义" if terms else ""
 

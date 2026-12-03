@@ -161,7 +161,7 @@ class DefinitionFlowTests(unittest.IsolatedAsyncioTestCase):
         def search(data):
             service.calls.append(data)
             results = [] if data['scope'] == 'notes' else (
-                [definition] if 'definition' in data['query'] else distractors())
+                [definition] if data['query'] == "How is heart failure (HF) defined?" else distractors())
             return {'results': results, 'warning': None}
         service.search = search
         model = ScriptedModel([answer, SUPPORT])

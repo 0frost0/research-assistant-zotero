@@ -6,6 +6,9 @@ import (
 )
 
 func TestDefinitionAndFollowupScope(t *testing.T) {
+	if definitionQuery("什么是心衰") != "How is heart failure (HF) defined?" {
+		t.Fatal("expected an English definition question for the known alias")
+	}
 	if definitionQuery("什么是EHR？") != "EHR definition 定义" {
 		t.Fatal("definition hint missing")
 	}

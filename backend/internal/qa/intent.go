@@ -30,18 +30,15 @@ func definitionQuery(question string) string {
 		if utf8.RuneCountInString(subject) <= 1 || utf8.RuneCountInString(subject) > 120 || multiQuestion.MatchString(subject) {
 			continue
 		}
-		terms := []string{subject}
 		switch subject {
-		case "心衰":
-			terms = append(terms, "心力衰竭", "heart failure")
-		case "心力衰竭":
-			terms = append(terms, "心衰", "heart failure")
+		case "心衰", "心力衰竭":
+			return "How is heart failure (HF) defined?"
 		case "痴呆":
-			terms = append(terms, "dementia")
+			return "How is dementia defined?"
 		case "阿尔茨海默":
-			terms = append(terms, "alzheimer dementia")
+			return "How is alzheimer dementia defined?"
 		}
-		return strings.Join(terms, " ") + " definition 定义"
+		return subject + " definition 定义"
 	}
 	return ""
 }
