@@ -14,6 +14,7 @@ import (
 type fakeWorker struct {
 	values   []Object
 	roles    []string
+	payloads []Object
 	pool     []Object
 	searches int
 }
@@ -62,6 +63,7 @@ func (f *fakeWorker) Search(context.Context, string, Object) (Object, error) {
 }
 func (f *fakeWorker) Call(_ context.Context, _ string, op string, d Object) (Object, error) {
 	f.roles = append(f.roles, store.String(d["role"]))
+	f.payloads = append(f.payloads, asJSON(d["payload"].(Object)))
 	value := f.values[0]
 	f.values = f.values[1:]
 	return Object{"value": asJSON(value), "usage": Object{"input_tokens": 1, "output_tokens": 1}}, nil
@@ -145,7 +147,7 @@ func TestAdaptiveCallsBounded(t *testing.T) {
 	defer s.DB.Close()
 	ctx := context.Background()
 	b, _ := s.Create(ctx, Object{"connection": "fixture", "library": "user:0", "collection": "A", "name": "A"})
-	hit := Object{"kind": "original", "source_id": "paper.pdf", "revision": 1, "page": 1, "quote": "143M parameters"}
+	hit := Object{"kind": "original", "source_id": "paper.pdf", "title": "Study A", "revision": 1, "page": 1, "quote": "143M parameters in the small configuration."}
 	selected := selectEvidence([]Object{hit}, false, false)
 	draft := Object{"claims": []Object{{"text": "143M", "citations": []Object{{"evidence_id": selected[0]["evidence_id"], "quote": "143M parameters"}}}}}
 	review := Object{"question_relevant": false, "followup_query": "better query", "verdicts": []Object{{"claim_index": 0, "supported": false, "reason": "wrong scope"}}}
@@ -157,5 +159,13 @@ func TestAdaptiveCallsBounded(t *testing.T) {
 	}
 	if len(f.roles) != 4 || f.searches != 2 || result["status"] != "no_evidence" {
 		t.Fatal(result, f.roles, f.searches)
+	}
+	cite := array(array(f.payloads[1]["claims"])[0]["citations"])[0]
+	if cite["source_title"] != "Study A" || cite["quote"] != "143M parameters" || f.payloads[1]["evidence"] != nil {
+		t.Fatal("review did not receive scoped citation", cite)
+	}
+	feedback := array(f.payloads[2]["previous_feedback"])
+	if len(feedback) == 0 || feedback[0]["problem"] != "wrong scope" {
+		t.Fatal("lost the reviewer's reason", feedback)
 	}
 }

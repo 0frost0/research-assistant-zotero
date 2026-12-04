@@ -114,7 +114,7 @@ func (r *run) original(data, snapshot Object, ids []string, config Object) (Obje
 			for _, claim := range candidates {
 				cites := []Object{}
 				for _, cite := range array(claim["citations"]) {
-					cites = append(cites, Object{"evidence_id": cite["evidence_id"], "quote": cite["support_quote"], "page": cite["page"]})
+					cites = append(cites, Object{"evidence_id": cite["evidence_id"], "source_title": store.String(cite["title"]), "quote": cite["support_quote"], "page": cite["page"]})
 				}
 				reviewClaims = append(reviewClaims, Object{"text": claim["text"], "citations": cites})
 			}
@@ -136,17 +136,24 @@ func (r *run) original(data, snapshot Object, ids []string, config Object) (Obje
 						matches = append(matches, v)
 					}
 				}
-				if len(matches) == 1 && matches[0]["supported"] == true && relevant {
-					accepted = append(accepted, claim)
+				if len(matches) == 1 && matches[0]["supported"] == true {
+					if relevant {
+						accepted = append(accepted, claim)
+					}
 				} else {
-					feedback = append(feedback, Object{"claim": claim["text"], "problem": "支持性复核缺失、重复或未通过"})
+					reason := "复核缺失或重复"
+					if len(matches) == 1 {
+						reason = store.String(matches[0]["reason"])
+					}
+					feedback = append(feedback, Object{"claim": claim["text"], "problem": reason})
 				}
 			}
 			if !relevant {
 				gaps = append(gaps, "检索到的内容与问题范围不一致，不能作为该问题的答案。")
+				feedback = append(feedback, Object{"problem": "证据只与主题相关，不能回答原问题；请改写检索词或拒答。"})
 			}
 			if len(accepted) < len(candidates) {
-				gaps = append(gaps, "部分结论未通过支持性复核，已隐藏。")
+				gaps = append(gaps, "部分草稿未通过引文支持或问题相关性复核，已隐藏。")
 			}
 		}
 		if len(candidates) != len(array(draft["claims"])) {

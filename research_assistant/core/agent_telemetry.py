@@ -124,6 +124,10 @@ def summarize_qa_trace(trace):
             item["error_type"] = call["error_type"]
         if type(call.get("images_sent")) is int:
             item["images_sent"] = call["images_sent"]
+        if item["role"] == "review":
+            for key in ("off_topic_verdicts", "unsupported_verdicts"):
+                if type(call.get(key)) is int and 0 <= call[key] <= 6:
+                    item[key] = call[key]
         if type(call.get("input_tokens")) is int and type(call.get("output_tokens")) is int:
             item["input_tokens"] = call["input_tokens"]
             item["output_tokens"] = call["output_tokens"]

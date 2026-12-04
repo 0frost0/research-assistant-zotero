@@ -10,7 +10,7 @@ from unittest.mock import patch, Mock, AsyncMock
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from research_assistant.knowledge.qa import (CombinedQA, EvidenceQA, MemoryQA,
+from research_assistant.knowledge.qa import (CombinedQA, EvidenceQA, MemoryQA, ScopedReview,
                                               note_candidate_relevant,
                                               select_candidates, select_note_candidates)
 from research_assistant.knowledge.store import KnowledgeStore
@@ -64,6 +64,17 @@ REJECT = {"question_relevant": True, "verdicts": [{"claim_index": 0, "supported"
 
 
 class EvidenceQATests(unittest.IsolatedAsyncioTestCase):
+    def test_model_review_requires_support_and_an_answer_to_the_question(self):
+        verdicts = [{"claim_index": i, "supported": supported, "answers_question": responsive, "reason": "fixture"}
+                    for i, (supported, responsive) in enumerate(((True, True), (True, False), (False, True)))]
+        review = ScopedReview(question_relevant=True, verdicts=verdicts).as_review()
+        self.assertEqual([v.supported for v in review.verdicts], [True, False, False])
+        self.assertNotIn("answers_question", review.model_dump()["verdicts"][0])
+        for invalid in ({"answers_question": "false"}, {}):
+            value = {"claim_index": 0, "supported": True, "reason": "fixture", **invalid}
+            with self.assertRaises(ValueError):
+                ScopedReview(question_relevant=True, verdicts=[value])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -497,9 +508,17 @@ class EvidenceQATests(unittest.IsolatedAsyncioTestCase):
 
     async def test_review_only_sees_cited_excerpt_and_feedback_reaches_correction(self):
         reject = {"question_relevant": True, "verdicts": [{"claim_index": 0, "supported": False, "reason": "引文缺少条件"}]}
-        result = await self.qa([answer, reject, answer, SUPPORT]).ask(self.data)
+        def short_quote(payload):
+            draft = answer(payload)
+            draft["claims"][0]["citations"][0]["quote"] = "did not improve survival"
+            return draft
+        result = await self.qa([short_quote, reject, answer, SUPPORT]).ask(self.data)
         self.assertEqual(result["status"], "answered")
         self.assertNotIn("evidence", self.model.payloads[1])
+        citation = self.model.payloads[1]["claims"][0]["citations"][0]
+        self.assertEqual(citation["source_title"], hit()["title"])
+        self.assertEqual(citation["quote"], "did not improve survival")
+        self.assertNotIn("small cohort", json.dumps(self.model.payloads[1]))
         self.assertTrue(self.model.payloads[2]["previous_feedback"])
         self.assertEqual(result["trace"]["correction_rounds"], 1)
         self.assertEqual(result["trace"]["retrieval_calls"], 1)

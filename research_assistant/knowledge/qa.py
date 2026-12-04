@@ -78,6 +78,21 @@ class Review(StrictModel):
     question_relevant: bool = Field(strict=True)
 
 
+class ScopedVerdict(Verdict):
+    answers_question: bool = Field(strict=True, description="直接回答所问的一项，或给出理解该答案所必需的条件。")
+
+
+class ScopedReview(Review):
+    verdicts: list[ScopedVerdict] = Field(default_factory=list, max_length=6)
+
+    def as_review(self) -> Review:
+        # Keep the workflow and the Go worker protocol on the same Review contract.
+        return Review(question_relevant=self.question_relevant, followup_query=self.followup_query,
+                      verdicts=[Verdict(claim_index=v.claim_index, supported=v.supported and v.answers_question,
+                                        reason=v.reason if v.answers_question else "结论未回答所问。" + v.reason[:480])
+                                for v in self.verdicts])
+
+
 class Sufficiency(StrictModel):
     """Experimental model judgment, not a calibrated probability or gold label."""
     sufficient: bool = Field(strict=True)
@@ -304,16 +319,23 @@ class ModelCaller:
         from langchain_core.messages import HumanMessage, SystemMessage
         visual_inputs = payload.get("_visual_inputs", [])
         multimodal = payload.get("multimodal", False)
-        schema = (MemoryDraft if payload.get("memory_mode") else MultimodalDraft if multimodal else Draft) if role == "answer" else Review if role == "review" else Sufficiency if role == "sufficiency" else QueryRewrite
+        if role == "answer":
+            schema = MemoryDraft if payload.get("memory_mode") else MultimodalDraft if multimodal else Draft
+        else:
+            schema = {"review": ScopedReview, "sufficiency": Sufficiency}.get(role, QueryRewrite)
         instruction = (
             "根据用户问题和提供的原文证据，用中文给出至多6条有依据的结论，每条只表达一个原子事实，只回答所问。每条必须引用证据ID和逐字原文摘录，"
             "保留否定、条件、单位及数字。不得将相关话题当作答案；资料不足则claims为空并说明gaps。"
+            "对于包含多个子问的问题，分别回答所问各项。省略同段中没有被问到、也不影响答案成立的流程细节。"
             "定义类问题优先给出证据明确支持的核心定义，不要求同时覆盖病因、诊断、治疗与预后；证据未覆盖的扩展内容不要附带生成。"
             "有缺口时提出一个保持原问题范围的检索词，可用英文术语，写入followup_query；充分时留空。若有previous_feedback，针对它纠正引用或删除无依据的附带信息。"
             if role == "answer" else
             "先判断提供的证据是否真正覆盖用户问题的范围；仅主题相关、无法回答所问或问题要求的条件不在摘录中的，question_relevant必须为false。"
             "定义类问题只要求核心定义有据，不因未讨论用户没问的治疗或预后而判false；治疗试验或纳入标准不能自动代替疾病的通用定义。"
             "逐条检查claims的每一项事实是否被该条所引摘录全部支持，而非仅主题相关。不能从其他结论的摘录补证据。核对研究对象、条件、数字、单位、否定及因果强度。"
+            "每条分别返回两个独立布尔判断：supported表示摘录支持该事实；answers_question表示该事实直接回答用户明确问的一项，或是理解该答案不可缺的条件。"
+            "若删去这条，所有子问仍可同样完整回答，且这条只介绍相邻流程、背景或其他指标，answers_question应为false，即使supported为true。"
+            "有一条附带事实偏题时，单独判断其余结论及整组证据的范围。引文的source_title仅标识出处；方法、条件和结果仍须由该条摘录或所引图像支持。"
             "每条返回唯一claim_index(从0开始)、supported和简短reason；不确定视为不支持。"
             "返回question_relevant布尔值；如需补证据，提出一个保持原问题范围的followup_query，否则留空。"
             if role == "review" else
@@ -401,7 +423,12 @@ class ModelCaller:
             usage["parse_failure"] = ("invalid_tool_arguments" if getattr(raw, "invalid_tool_calls", None)
                                       else "schema_validation" if result.get("parsing_error") else "missing_structure")
         # Keep usage even when structured parsing failed.
-        return result.get("parsed"), usage
+        parsed = result.get("parsed")
+        if isinstance(parsed, ScopedReview):
+            usage["off_topic_verdicts"] = sum(not v.answers_question for v in parsed.verdicts)
+            usage["unsupported_verdicts"] = sum(not v.supported for v in parsed.verdicts)
+            parsed = parsed.as_review()
+        return parsed, usage
 
 
 class EvidenceQA:
@@ -497,6 +524,11 @@ class EvidenceQA:
                     parsed = ((MultimodalDraft if multimodal else Draft).model_validate(value) if role == "answer"
                               else validate_sufficiency(value, evidence) if role == "sufficiency"
                               else Review.model_validate(value))
+                    if role == "review":
+                        for key in ("off_topic_verdicts", "unsupported_verdicts"):
+                            count = (usage or {}).get(key)
+                            if type(count) is int and 0 <= count <= len(parsed.verdicts):
+                                call_trace[key] = count
                     call_trace["status"] = "succeeded"
                     return parsed
                 except asyncio.CancelledError:
@@ -671,7 +703,7 @@ class EvidenceQA:
                         # Review only the cited excerpts, not uncited context that can
                         # accidentally rescue an overbroad claim.
                         review_payload = {"question": question, "claims": [
-                            {"text": c["text"], "citations": [{"evidence_id": e["evidence_id"],
+                            {"text": c["text"], "citations": [{"evidence_id": e["evidence_id"], "source_title": e.get("title", ""),
                               **({"citation_type": "visual", "observation": e["observation"]} if e.get("citation_type") == "visual" else {"quote": e["support_quote"]}), "page": e["page"]} for e in c["citations"]]}
                             for c in candidates]}
                         if multimodal:
@@ -691,7 +723,7 @@ class EvidenceQA:
                             feedback.append({"problem": "证据只与主题相关，不能回答原问题；请改写检索词或拒答。"})
                             warnings.append("支持性复核判定证据未覆盖问题范围，已拒绝生成结论。")
                         if len(accepted) < len(candidates):
-                            gaps = gaps + ["部分结论未通过支持性复核，已隐藏；现有证据不足以支持完整回答。"]
+                            gaps = gaps + ["部分草稿未通过引文支持或问题相关性复核，已隐藏。"]
                     trace["steps"].append({"stage": "answer_review", "round": round_index + 1,
                                            "draft_claims": len(draft.claims), "grounded_claims": len(candidates),
                                            "accepted": len(accepted),

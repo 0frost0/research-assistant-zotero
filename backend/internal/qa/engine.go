@@ -147,6 +147,13 @@ func (r *run) call(role string, payload Object) (Object, error) {
 		valid = validDraft(v, r.scope == "notes")
 	case "review":
 		valid = validReview(v)
+		if valid {
+			for _, name := range []string{"off_topic_verdicts", "unsupported_verdicts"} {
+				if n, ok := store.Int(usage[name]); ok && n >= 0 && n <= int64(len(array(v["verdicts"]))) {
+					entry[name] = n
+				}
+			}
+		}
 	case "rewrite":
 		valid = v != nil && only(v, "query") && text(store.Default(v, "query", ""), 0, 300)
 	}

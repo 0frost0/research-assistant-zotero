@@ -47,6 +47,8 @@ def summarize_answer(answer, expected, rounds):
     excerpts = [dict(c, quote=c["support_quote"]) for c in citations]
     return {"status": answer["status"], "rounds": rounds,
             "returned_review_round": trace.get("returned_review_round"),
+            "review_verdict_counts": [{k: call[k] for k in ("off_topic_verdicts", "unsupported_verdicts") if k in call}
+                                      for call in trace.get("calls", []) if call["role"] == "review" and call["status"] == "succeeded"],
             "review": [{k: s.get(k) for k in ("round", "draft_claims", "grounded_claims", "accepted", "question_relevant")}
                        for s in trace["steps"] if s["stage"] == "answer_review"],
             "cited_passage_ranks": ranks(citations, expected), "cited_excerpt_ranks": ranks(excerpts, expected),
