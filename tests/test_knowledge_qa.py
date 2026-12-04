@@ -98,6 +98,25 @@ class EvidenceQATests(unittest.IsolatedAsyncioTestCase):
         abstain = DefinitionDraft(definition=None, missing="No definition found.").as_draft()
         self.assertEqual((abstain.claims, abstain.gaps), ([], ["No definition found."]))
 
+    async def test_definition_correction_resolves_a_sentence_only_in_the_current_evidence(self):
+        from research_assistant.knowledge.qa import DefinitionCorrection, ModelCaller
+        source = "An introduction. A syndrome with a labora-\ntory finding."
+        payload = {"question": "什么是心衰", "previous_feedback": [{"problem": "quote mismatch"}],
+                   "evidence": [{"evidence_id": "E1", "title": "fixture", "page": 2, "quote": source}]}
+        model = Mock()
+        with patch("research_assistant.agents.research_agent.build_chat_model", return_value=model):
+            for label in ("S2", "absent"):
+                reply = DefinitionCorrection(definition={"text": "A syndrome.", "excerpt_id": label}, missing="")
+                model.with_structured_output.return_value.ainvoke = AsyncMock(return_value={"parsed": reply})
+                result, _ = await ModelCaller()("answer", payload, 45)
+                self.assertIs(model.with_structured_output.call_args.args[0], DefinitionCorrection)
+                if label == "S2":
+                    citation = result.claims[0].citations[0]
+                    self.assertEqual((citation.evidence_id, citation.quote), ("E1", "A syndrome with a labora-\ntory finding."))
+                else:
+                    self.assertFalse(result.claims)
+                    self.assertTrue(result.gaps)
+
     async def test_only_supported_extras_can_be_dropped_without_marking_answer_incomplete(self):
         def two_claims(payload):
             draft = answer(payload)

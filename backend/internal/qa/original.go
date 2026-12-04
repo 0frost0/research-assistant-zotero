@@ -91,7 +91,13 @@ func (r *run) original(data, snapshot Object, ids []string, config Object) (Obje
 			status = "model_unavailable"
 			break
 		}
-		payload := Object{"question": r.question, "previous_feedback": feedback, "evidence": evidence}
+		// Retrieval IDs, ranks and display metadata are not answer evidence.
+		// Use the same citation IDs and four model-facing fields as Python.
+		passages := make([]Object, 0, len(evidence))
+		for _, e := range evidence {
+			passages = append(passages, Object{"evidence_id": e["evidence_id"], "title": e["title"], "page": e["page"], "quote": e["quote"]})
+		}
+		payload := Object{"question": r.question, "previous_feedback": feedback, "evidence": passages}
 		if len(conversation) > 0 {
 			payload["conversation"] = conversation
 		}

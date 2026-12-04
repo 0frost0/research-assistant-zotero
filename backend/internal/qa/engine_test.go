@@ -161,6 +161,10 @@ func TestAdaptiveCallsBounded(t *testing.T) {
 		t.Fatal(result, f.roles, f.searches)
 	}
 	cite := array(array(f.payloads[1]["claims"])[0]["citations"])[0]
+	passage := array(f.payloads[0]["evidence"])[0]
+	if !only(passage, "evidence_id", "title", "page", "quote") || passage["evidence_id"] != selected[0]["evidence_id"] || passage["quote"] != hit["quote"] {
+		t.Fatal("unexpected answer evidence", passage)
+	}
 	if cite["source_title"] != "Study A" || cite["quote"] != "143M parameters" || f.payloads[1]["evidence"] != nil {
 		t.Fatal("review did not receive scoped citation", cite)
 	}

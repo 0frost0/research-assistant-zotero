@@ -38,15 +38,53 @@ class Draft(StrictModel):
     followup_query: str = Field(default="", max_length=300)
 
 
-class DefinitionDraft(StrictModel):
-    definition: Claim | None = Field(description="原文明确给出的核心定义；找不到定义时填null。")
+class DefinitionResponse(StrictModel):
     missing: str = Field(max_length=500, description="仅填所问定义仍缺的内容，已答全时留空。")
     followup_query: str = Field(default="", max_length=300)
 
-    def as_draft(self):
+
+class DefinitionDraft(DefinitionResponse):
+    definition: Claim | None = Field(description="原文明确给出的核心定义；找不到定义时填null。")
+
+    def as_draft(self) -> Draft:
         return Draft(claims=[self.definition] if self.definition else [],
                      gaps=[self.missing] if self.missing.strip() else [],
                      followup_query=self.followup_query)
+
+
+class DefinitionExcerpt(StrictModel):
+    text: str = Field(min_length=1, max_length=1200)
+    excerpt_id: str = Field(min_length=1, max_length=32)
+
+
+class DefinitionCorrection(DefinitionResponse):
+    definition: DefinitionExcerpt | None
+
+    def resolve(self, excerpts):
+        if self.definition is None:
+            return Draft(gaps=[self.missing or "候选原文未给出所问定义。"], followup_query=self.followup_query)
+        cite = excerpts.get(self.definition.excerpt_id)
+        if cite is None:
+            return Draft(gaps=["所选定义引文不在本轮证据中。"], followup_query=self.followup_query)
+        return Draft(claims=[Claim(text=self.definition.text, citations=[cite])],
+                     gaps=[self.missing] if self.missing.strip() else [], followup_query=self.followup_query)
+
+
+def definition_excerpts(evidence):
+    """Give a correction model addressable source sentences without rewriting them."""
+    passages, citations = [], {}
+    for item in evidence:
+        choices = {}
+        for sentence in re.split(r"(?<=[。！？])|(?<=[.!?])\s+", item["quote"]):
+            sentence = sentence.strip()
+            if len(normalized(sentence)) < 8 or len(sentence) > 1000:
+                continue
+            label = f"S{len(citations) + 1}"
+            choices[label] = sentence
+            citations[label] = Citation(evidence_id=item["evidence_id"], quote=sentence)
+        if choices:
+            passages.append({"title": item["title"], "page": item["page"], "excerpts": choices})
+    return passages, citations
 
 
 class VisualCitation(StrictModel):
@@ -418,6 +456,16 @@ class ModelCaller:
                 "找不到核心定义时 definition 为 null，说明缺口并提出限定在同一概念的检索词。"
                 "有 previous_feedback 时修正引文或结论。提供了核心定义时 missing 和 followup_query 留空。"
             )
+            if payload.get("previous_feedback"):
+                passages, excerpt_map = definition_excerpts(payload["evidence"])
+                if passages:
+                    schema = DefinitionCorrection
+                    payload = {**payload, "evidence": passages}
+                    instruction = (
+                        "仅用输入的原文回答这个概念的核心定义。选择能独立支持定义的一条原句，"
+                        "在definition填写该句的excerpt_id和一句忠实的中文定义text。不要补充引句以外的细节。"
+                        "若没有能支持定义的原句，definition填null并在missing写出缺口；能够回答则missing和followup_query留空。"
+                    )
         elif payload.get("memory_mode") and role == "answer":
             instruction = (
                 "根据用户自己的阅读记录回答问题。记录不是论文原文，不能把记录中的观点改写成论文事实。"
@@ -491,7 +539,9 @@ class ModelCaller:
                                       else "schema_validation" if result.get("parsing_error") else "missing_structure")
         # Keep usage even when structured parsing failed.
         parsed = result.get("parsed")
-        if isinstance(parsed, DefinitionDraft):
+        if isinstance(parsed, DefinitionCorrection):
+            parsed = parsed.resolve(excerpt_map)
+        elif isinstance(parsed, DefinitionDraft):
             parsed = parsed.as_draft()
         if isinstance(parsed, Draft) and not payload.get("memory_mode"):
             sources = {e["evidence_id"]: e["quote"] for e in payload.get("evidence", []) if isinstance(e.get("quote"), str)}
