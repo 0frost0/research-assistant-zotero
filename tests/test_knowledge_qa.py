@@ -10,7 +10,7 @@ from unittest.mock import patch, Mock, AsyncMock
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from research_assistant.knowledge.qa import (CombinedQA, EvidenceQA, MemoryQA, ScopedReview,
+from research_assistant.knowledge.qa import (CombinedQA, EvidenceQA, MemoryQA, ScopedReview, restore_print_ligatures,
                                               note_candidate_relevant,
                                               select_candidates, select_note_candidates)
 from research_assistant.knowledge.store import KnowledgeStore
@@ -67,13 +67,59 @@ class EvidenceQATests(unittest.IsolatedAsyncioTestCase):
     def test_model_review_requires_support_and_an_answer_to_the_question(self):
         verdicts = [{"claim_index": i, "supported": supported, "answers_question": responsive, "reason": "fixture"}
                     for i, (supported, responsive) in enumerate(((True, True), (True, False), (False, True)))]
-        review = ScopedReview(question_relevant=True, verdicts=verdicts).as_review()
+        review = ScopedReview(question_relevant=True, verdicts=verdicts, remaining_gap="").as_review(3)
         self.assertEqual([v.supported for v in review.verdicts], [True, False, False])
         self.assertNotIn("answers_question", review.model_dump()["verdicts"][0])
         for invalid in ({"answers_question": "false"}, {}):
             value = {"claim_index": 0, "supported": True, "reason": "fixture", **invalid}
             with self.assertRaises(ValueError):
-                ScopedReview(question_relevant=True, verdicts=[value])
+                ScopedReview(question_relevant=True, verdicts=[value], remaining_gap="")
+
+    def test_print_ligatures_return_the_original_span_and_preserve_scientific_text(self):
+        src = "Source: CO ﬁlm, 3.5 mL in ﬂasks."
+        self.assertEqual(restore_print_ligatures("CO film, 3.5 mL in flasks", src), "CO ﬁlm, 3.5 mL in ﬂasks")
+        for bad in ("Co film, 3.5 mL in flasks", "CO film, 35 mL in flasks", "ilm, 3.5 mL", "CO f"):
+            self.assertEqual(restore_print_ligatures(bad, src), bad)
+        self.assertEqual(restore_print_ligatures("recovered film", "re-covered ﬁlm"), "recovered film")
+
+    async def test_simple_glossary_definition_uses_one_definition_and_preserves_original_quote(self):
+        from research_assistant.knowledge.qa import Claim, DefinitionDraft, Draft, ModelCaller
+        claim = Claim(text="A definition.", citations=[{"evidence_id": "E1", "quote": "The film result"}])
+        one = DefinitionDraft(definition=claim, missing="")
+        model = Mock()
+        evidence = [{"evidence_id": "E1", "quote": "The ﬁlm result."}]
+        with patch("research_assistant.agents.research_agent.build_chat_model", return_value=model):
+            for question, schema, reply in (("什么是心衰？", DefinitionDraft, one),
+                                            ("什么是心衰，以及如何诊断？", Draft, Draft(claims=[claim]))):
+                model.with_structured_output.return_value.ainvoke = AsyncMock(return_value={"parsed": reply})
+                result, _ = await ModelCaller()("answer", {"question": question, "evidence": evidence}, 45)
+                self.assertIs(model.with_structured_output.call_args.args[0], schema)
+                self.assertEqual(result.claims[0].citations[0].quote, "The ﬁlm result")
+        abstain = DefinitionDraft(definition=None, missing="No definition found.").as_draft()
+        self.assertEqual((abstain.claims, abstain.gaps), ([], ["No definition found."]))
+
+    async def test_only_supported_extras_can_be_dropped_without_marking_answer_incomplete(self):
+        def two_claims(payload):
+            draft = answer(payload)
+            draft["claims"] += [{**draft["claims"][0], "text": "An incidental detail."}]
+            return draft
+
+        verdicts = [{"claim_index": i, "supported": True, "answers_question": i == 0, "reason": "fixture"}
+                    for i in (0, 1)]
+        def decision(**kw):
+            return ScopedReview(**{"question_relevant": True, "remaining_gap": "", "verdicts": verdicts, **kw}).as_review(2)
+
+        result = await self.qa([two_claims, decision()]).ask(self.data)
+        self.assertEqual((result["status"], len(result["claims"]), result["trace"]["model_calls"]), ("answered", 1, 2))
+        for changes in ({"verdicts": verdicts[:1]}, {"verdicts": [verdicts[0]] * 2},
+                        {"verdicts": [verdicts[0], {**verdicts[1], "supported": False}]},
+                        {"question_relevant": False}, {"followup_query": "unresolved condition"},
+                        {"remaining_gap": "missing requested duration"}):
+            self.assertFalse(decision(**changes).only_extras_removed)
+        missing = "missing requested duration"
+        partial = await self.qa([two_claims, decision(remaining_gap=missing)]).ask({**self.data, "strategy": "fixed"})
+        self.assertEqual(partial["status"], "partial")
+        self.assertIn(missing, partial["gaps"])
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

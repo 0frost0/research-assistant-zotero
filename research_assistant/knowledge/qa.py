@@ -14,7 +14,7 @@ from research_assistant.knowledge.store import text
 from research_assistant.knowledge.service import search_ready, IndexBuilding
 from research_assistant.memory.store import Conflict
 from research_assistant.core.service_context import llm_config, review_model
-from research_assistant.retrieval.query_intent import definition_query, definition_rank
+from research_assistant.retrieval.query_intent import QUERY_ALIASES, definition_query, definition_rank, definition_subject
 
 
 class StrictModel(BaseModel):
@@ -36,6 +36,17 @@ class Draft(StrictModel):
     gaps: list[str] = Field(default_factory=list, max_length=6)
     # A search proposal, never an instruction to execute arbitrary tools.
     followup_query: str = Field(default="", max_length=300)
+
+
+class DefinitionDraft(StrictModel):
+    definition: Claim | None = Field(description="原文明确给出的核心定义；找不到定义时填null。")
+    missing: str = Field(max_length=500, description="仅填所问定义仍缺的内容，已答全时留空。")
+    followup_query: str = Field(default="", max_length=300)
+
+    def as_draft(self):
+        return Draft(claims=[self.definition] if self.definition else [],
+                     gaps=[self.missing] if self.missing.strip() else [],
+                     followup_query=self.followup_query)
 
 
 class VisualCitation(StrictModel):
@@ -70,24 +81,35 @@ class Verdict(StrictModel):
     reason: str = Field(max_length=500)
 
 
-class Review(StrictModel):
-    verdicts: list[Verdict] = Field(default_factory=list, max_length=6)
+class ReviewScope(StrictModel):
     followup_query: str = Field(default="", max_length=300)
     # Required so a provider that omits the scope decision fails closed instead
     # of silently accepting topic-related evidence as an answer.
     question_relevant: bool = Field(strict=True)
 
 
+class Review(ReviewScope):
+    verdicts: list[Verdict] = Field(default_factory=list, max_length=6)
+    remaining_gap: str = Field(default="", max_length=500)
+    only_extras_removed: bool = Field(default=False, strict=True)
+
+
 class ScopedVerdict(Verdict):
     answers_question: bool = Field(strict=True, description="直接回答所问的一项，或给出理解该答案所必需的条件。")
 
 
-class ScopedReview(Review):
+class ScopedReview(ReviewScope):
     verdicts: list[ScopedVerdict] = Field(default_factory=list, max_length=6)
+    remaining_gap: str = Field(max_length=500, description="仅写通过两项判断的结论仍未回答的明确子问；已答全填空字符串。")
 
-    def as_review(self) -> Review:
-        # Keep the workflow and the Go worker protocol on the same Review contract.
+    def as_review(self, claim_count: int) -> Review:
+        # A missing or duplicate verdict must never suppress a correction.
+        extras_only = (self.question_relevant and not self.remaining_gap.strip() and not self.followup_query.strip()
+                       and sorted(v.claim_index for v in self.verdicts) == list(range(claim_count))
+                       and all(v.supported for v in self.verdicts)
+                       and 0 < sum(v.answers_question for v in self.verdicts) < claim_count)
         return Review(question_relevant=self.question_relevant, followup_query=self.followup_query,
+                      remaining_gap=self.remaining_gap.strip(), only_extras_removed=extras_only,
                       verdicts=[Verdict(claim_index=v.claim_index, supported=v.supported and v.answers_question,
                                         reason=v.reason if v.answers_question else "结论未回答所问。" + v.reason[:480])
                                 for v in self.verdicts])
@@ -116,6 +138,34 @@ def validate_sufficiency(value, evidence):
 def normalized(value):
     # Preserve case: scientific symbols such as CO and Co are not equivalent.
     return re.sub(r"\s+", "", value)
+
+
+_PRINT_LIGATURES = str.maketrans({"ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl"})
+
+
+def restore_print_ligatures(quote, source):
+    """Map a typeset ligature match back to a contiguous span of the cited source."""
+    needle = normalized(quote)
+    if needle in normalized(source) or not any(ord(ch) in _PRINT_LIGATURES for ch in quote + source):
+        return quote
+    needle = needle.translate(_PRINT_LIGATURES)
+    pieces, offsets = [], []
+    for index, ch in enumerate(source):
+        if not ch.isspace():
+            letters = ch.translate(_PRINT_LIGATURES)
+            pieces.append(letters)
+            offsets.extend([index] * len(letters))
+    view = "".join(pieces)
+    start = view.find(needle)
+    while start >= 0:
+        end = start + len(needle)
+        if ((not start or offsets[start] != offsets[start - 1])
+                and (end == len(view) or offsets[end] != offsets[end - 1])):
+            span = source[offsets[start]:offsets[end - 1] + 1]
+            if len(span) <= 1000:
+                return span
+        start = view.find(needle, start + 1)
+    return quote
 
 
 def select_candidates(hits, strategy="selected", limit=6, char_budget=12000, *, question="",
@@ -327,6 +377,9 @@ class ModelCaller:
             "根据用户问题和提供的原文证据，用中文给出至多6条有依据的结论，每条只表达一个原子事实，只回答所问。每条必须引用证据ID和逐字原文摘录，"
             "保留否定、条件、单位及数字。不得将相关话题当作答案；资料不足则claims为空并说明gaps。"
             "对于包含多个子问的问题，分别回答所问各项。省略同段中没有被问到、也不影响答案成立的流程细节。"
+            "简单的定义或数值问题优先用一条直接结论。定义明确时无需补充诊断标准、各指南差异或列举每篇来源。"
+            "若问题索要特定实验的指标、数值或条件，原文只涉及同名研究或另一指标时，claims留空，在gaps说明缺什么。"
+            "不能用未提及某结果推出研究未测量它。引文选能支撑结论的连续短句，保留原文拼写、连字和断词符号。"
             "定义类问题优先给出证据明确支持的核心定义，不要求同时覆盖病因、诊断、治疗与预后；证据未覆盖的扩展内容不要附带生成。"
             "有缺口时提出一个保持原问题范围的检索词，可用英文术语，写入followup_query；充分时留空。若有previous_feedback，针对它纠正引用或删除无依据的附带信息。"
             if role == "answer" else
@@ -336,6 +389,10 @@ class ModelCaller:
             "每条分别返回两个独立布尔判断：supported表示摘录支持该事实；answers_question表示该事实直接回答用户明确问的一项，或是理解该答案不可缺的条件。"
             "若删去这条，所有子问仍可同样完整回答，且这条只介绍相邻流程、背景或其他指标，answers_question应为false，即使supported为true。"
             "有一条附带事实偏题时，单独判断其余结论及整组证据的范围。引文的source_title仅标识出处；方法、条件和结果仍须由该条摘录或所引图像支持。"
+            "仅根据最终同时通过两项判断的结论填写remaining_gap，只记录用户明确问但还未答出的部分。所有子问已覆盖时留空，删去未问的背景不构成缺口。"
+            "用户索要具体测量时，摘录只说明研究主题、提供其他指标或没有提及所问测量，不能作为该测量的回答。"
+            "draft_gaps 是草稿提示的缺口，不是证据。若草稿称所问指标缺失，须在引文内找到该指标与数值的直接对应才能推翻这个缺口。"
+            "用另一个指标纠正问题前提不算回答所问，answers_question=false；全组仅含这种替代时question_relevant=false。明确询问是否做过某测量时，原文明确的否定可回答。"
             "每条返回唯一claim_index(从0开始)、supported和简短reason；不确定视为不支持。"
             "返回question_relevant布尔值；如需补证据，提出一个保持原问题范围的followup_query，否则留空。"
             if role == "review" else
@@ -351,7 +408,17 @@ class ModelCaller:
                 "不足时 sufficient=false，gaps明确缺失信息，可提供一个保持原问题范围的 followup_query；不提供则留空。"
                 "只能引用输入的证据ID，不得要求外部工具或放宽知识库范围。此判断不是科学事实认证。"
             )
-        if payload.get("memory_mode") and role == "answer":
+        if (role == "answer" and schema is Draft and not payload.get("conversation")
+                and definition_subject(payload.get("question", "")) in QUERY_ALIASES):
+            schema = DefinitionDraft
+            instruction = (
+                "用户只问一个概念的含义。从 evidence 选一条明确定义这个概念的原文，用一句中文表达其核心含义，"
+                "在 definition 的 citations 填写对应 evidence_id 和可连续逐字复制的原文短句，保留必要限定。"
+                "同一概念有多个来源时选能独立支持定义的一处。诊断步骤、流行病学、分型、预后和其他概念的定义都不能补作定义。"
+                "找不到核心定义时 definition 为 null，说明缺口并提出限定在同一概念的检索词。"
+                "有 previous_feedback 时修正引文或结论。提供了核心定义时 missing 和 followup_query 留空。"
+            )
+        elif payload.get("memory_mode") and role == "answer":
             instruction = (
                 "根据用户自己的阅读记录回答问题。记录不是论文原文，不能把记录中的观点改写成论文事实。"
                 "每条结论必须引用提供的记录ID和逐字摘录；记录不足时claims为空并说明gaps。"
@@ -424,10 +491,18 @@ class ModelCaller:
                                       else "schema_validation" if result.get("parsing_error") else "missing_structure")
         # Keep usage even when structured parsing failed.
         parsed = result.get("parsed")
+        if isinstance(parsed, DefinitionDraft):
+            parsed = parsed.as_draft()
+        if isinstance(parsed, Draft) and not payload.get("memory_mode"):
+            sources = {e["evidence_id"]: e["quote"] for e in payload.get("evidence", []) if isinstance(e.get("quote"), str)}
+            for claim in parsed.claims:
+                for cite in claim.citations:
+                    if isinstance(cite, Citation) and cite.evidence_id in sources:
+                        cite.quote = restore_print_ligatures(cite.quote, sources[cite.evidence_id])
         if isinstance(parsed, ScopedReview):
             usage["off_topic_verdicts"] = sum(not v.answers_question for v in parsed.verdicts)
             usage["unsupported_verdicts"] = sum(not v.supported for v in parsed.verdicts)
-            parsed = parsed.as_review()
+            parsed = parsed.as_review(len(payload["claims"]))
         return parsed, usage
 
 
@@ -702,7 +777,7 @@ class EvidenceQA:
                     if candidates:
                         # Review only the cited excerpts, not uncited context that can
                         # accidentally rescue an overbroad claim.
-                        review_payload = {"question": question, "claims": [
+                        review_payload = {"question": question, "draft_gaps": draft.gaps, "claims": [
                             {"text": c["text"], "citations": [{"evidence_id": e["evidence_id"], "source_title": e.get("title", ""),
                               **({"citation_type": "visual", "observation": e["observation"]} if e.get("citation_type") == "visual" else {"quote": e["support_quote"]}), "page": e["page"]} for e in c["citations"]]}
                             for c in candidates]}
@@ -722,7 +797,12 @@ class EvidenceQA:
                             gaps = gaps + ["检索到的内容与问题范围不一致，不能作为该问题的答案。"]
                             feedback.append({"problem": "证据只与主题相关，不能回答原问题；请改写检索词或拒答。"})
                             warnings.append("支持性复核判定证据未覆盖问题范围，已拒绝生成结论。")
-                        if len(accepted) < len(candidates):
+                        if review.remaining_gap:
+                            if review.remaining_gap not in gaps:
+                                gaps = gaps + [review.remaining_gap]
+                            if next_query.strip():
+                                feedback.append({"problem": review.remaining_gap})
+                        if len(accepted) < len(candidates) and (not review.only_extras_removed or next_query.strip()):
                             gaps = gaps + ["部分草稿未通过引文支持或问题相关性复核，已隐藏。"]
                     trace["steps"].append({"stage": "answer_review", "round": round_index + 1,
                                            "draft_claims": len(draft.claims), "grounded_claims": len(candidates),

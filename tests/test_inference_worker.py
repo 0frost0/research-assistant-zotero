@@ -4,15 +4,27 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from starlette.testclient import TestClient
 from research_assistant.knowledge.service import KnowledgeService, note_source
+from research_assistant.knowledge.qa import Review
 from research_assistant.knowledge.store import KnowledgeStore
 from research_assistant.web.inference_worker import create_worker
 
 
 class InferenceWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_review_coverage_fields_require_worker_client_opt_in(self):
+        value = Review(question_relevant=True, remaining_gap="duration")
+        with tempfile.TemporaryDirectory() as root, patch(
+                "research_assistant.web.inference_worker.ModelCaller", return_value=AsyncMock(return_value=(value, {}))):
+            with TestClient(create_worker(Path(root), "worker-token"), headers={"Authorization": "Bearer worker-token"}) as client:
+                req = {"connection": "", "role": "review", "payload": {"claims": []}}
+                legacy = client.post("/internal/model", json=req).json()["value"]
+                current = client.post("/internal/model", json={**req, "include_review_coverage": True}).json()["value"]
+                self.assertEqual(set(legacy), {"verdicts", "question_relevant", "followup_query"})
+                self.assertEqual(current["remaining_gap"], "duration")
+
     async def test_search_accepts_connection_without_saved_services(self):
         with tempfile.TemporaryDirectory() as root:
             app = create_worker(Path(root), "worker-token")

@@ -16,7 +16,7 @@ from starlette.routing import Route
 from research_assistant.core.service_context import stored_service_context
 from research_assistant.knowledge.store import Conflict, KnowledgeStore
 from research_assistant.knowledge.service import KnowledgeService, IndexBuilding
-from research_assistant.knowledge.qa import ModelCaller
+from research_assistant.knowledge.qa import ModelCaller, Review
 
 
 def create_worker(root, token):
@@ -38,6 +38,9 @@ def create_worker(root, token):
                     )
                 elif operation == "model":
                     value, usage = await ModelCaller()(data["role"], payload, min(data.get("timeout", 45), 45))
+                    if isinstance(value, Review) and data.get("include_review_coverage") is not True:
+                        # Released Go binaries validate the exact set of review fields.
+                        value = value.model_dump(exclude={"remaining_gap", "only_extras_removed"})
                     result = {"value": value.model_dump() if hasattr(value, "model_dump") else value, "usage": usage}
                 elif operation == "comparison-model":
                     from research_assistant.agents.comparison_workflow import call_model

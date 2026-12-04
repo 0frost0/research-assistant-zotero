@@ -118,7 +118,7 @@ func (r *run) original(data, snapshot Object, ids []string, config Object) (Obje
 				}
 				reviewClaims = append(reviewClaims, Object{"text": claim["text"], "citations": cites})
 			}
-			review, err := r.call("review", Object{"question": r.question, "claims": reviewClaims})
+			review, err := r.call("review", Object{"question": r.question, "draft_gaps": gaps, "claims": reviewClaims})
 			if err != nil {
 				status = "unavailable"
 				accepted = []Object{}
@@ -152,7 +152,15 @@ func (r *run) original(data, snapshot Object, ids []string, config Object) (Obje
 				gaps = append(gaps, "检索到的内容与问题范围不一致，不能作为该问题的答案。")
 				feedback = append(feedback, Object{"problem": "证据只与主题相关，不能回答原问题；请改写检索词或拒答。"})
 			}
-			if len(accepted) < len(candidates) {
+			if gap := strings.TrimSpace(store.String(review["remaining_gap"])); gap != "" {
+				if !slices.Contains(gaps, gap) {
+					gaps = append(gaps, gap)
+				}
+				if strings.TrimSpace(next) != "" {
+					feedback = append(feedback, Object{"problem": gap})
+				}
+			}
+			if len(accepted) < len(candidates) && (review["only_extras_removed"] != true || strings.TrimSpace(next) != "") {
 				gaps = append(gaps, "部分草稿未通过引文支持或问题相关性复核，已隐藏。")
 			}
 		}

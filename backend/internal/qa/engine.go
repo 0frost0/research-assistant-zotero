@@ -118,7 +118,11 @@ func (r *run) call(role string, payload Object) (Object, error) {
 	r.trace["calls"] = append(r.trace["calls"].([]Object), entry)
 	ctx, cancel := context.WithTimeout(r.ctx, 45*time.Second)
 	defer cancel()
-	result, err := r.engine.Worker.Call(ctx, r.connection, "model", Object{"role": role, "payload": payload, "timeout": 45})
+	request := Object{"role": role, "payload": payload, "timeout": 45}
+	if role == "review" {
+		request["include_review_coverage"] = true
+	}
+	result, err := r.engine.Worker.Call(ctx, r.connection, "model", request)
 	defer func() { entry["elapsed_ms"] = time.Since(start).Milliseconds() }()
 	if err != nil {
 		entry["status"] = "error"

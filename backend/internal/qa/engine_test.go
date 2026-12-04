@@ -169,3 +169,38 @@ func TestAdaptiveCallsBounded(t *testing.T) {
 		t.Fatal("lost the reviewer's reason", feedback)
 	}
 }
+
+func TestReviewOfExtrasAndMissingSubquestion(t *testing.T) {
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.DB.Close()
+	ctx := context.Background()
+	base, err := s.Create(ctx, Object{"connection": "fixture", "library": "user:0", "collection": "A", "name": "A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hit := Object{"kind": "original", "source_id": "paper.pdf", "revision": 1, "page": 1, "quote": "The value was three. Analysis used Python."}
+	id := selectEvidence([]Object{hit}, false, false)[0]["evidence_id"]
+	draft := Object{"claims": []Object{
+		{"text": "three", "citations": []Object{{"evidence_id": id, "quote": "The value was three."}}},
+		{"text": "Python", "citations": []Object{{"evidence_id": id, "quote": "Analysis used Python."}}},
+	}}
+	for _, gap := range []string{"", "missing duration"} {
+		review := Object{"question_relevant": true, "only_extras_removed": gap == "", "remaining_gap": gap,
+			"verdicts": []Object{{"claim_index": 0, "supported": true, "reason": "value"}, {"claim_index": 1, "supported": false, "reason": "extra"}}}
+		f := &fakeWorker{pool: []Object{hit}, values: []Object{draft, review, draft, review}}
+		engine := &Engine{Store: s, Worker: f}
+		result, err := engine.Ask(ctx, "fixture", Object{"query": "value?", "algorithm": "legacy", "kb_ids": []string{store.String(base["id"])}}, Object{"llm": Object{"model": "test", "api_key": "test"}})
+		if err != nil || len(array(result["claims"])) != 1 {
+			t.Fatal(err, result)
+		}
+		if gap == "" && (result["status"] != "answered" || len(f.roles) != 2) {
+			t.Fatal(result, f.roles)
+		}
+		if gap != "" && (result["status"] != "partial" || len(f.roles) != 4 || list(result["gaps"])[0] != gap) {
+			t.Fatal(result, f.roles)
+		}
+	}
+}

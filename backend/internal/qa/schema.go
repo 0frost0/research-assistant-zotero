@@ -132,7 +132,15 @@ func validDraft(v Object, memory bool) bool {
 	return true
 }
 func validReview(v Object) bool {
-	if v == nil || !only(v, "verdicts", "followup_query", "question_relevant") {
+	if v == nil || !only(v, "verdicts", "followup_query", "question_relevant", "only_extras_removed", "remaining_gap") {
+		return false
+	}
+	if extra, ok := v["only_extras_removed"]; ok {
+		if _, valid := extra.(bool); !valid {
+			return false
+		}
+	}
+	if gap, ok := v["remaining_gap"]; ok && !text(gap, 0, 500) {
 		return false
 	}
 	if _, ok := v["question_relevant"].(bool); !ok {
