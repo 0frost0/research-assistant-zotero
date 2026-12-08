@@ -30,7 +30,8 @@ try {
   } elseif (-not $nativeEngine) {
     $server = Start-Process $Python -ArgumentList @("-X", "utf8", "scripts/serve_knowledge.py", "--root", "$Target/backend", "--port", $Port) -WorkingDirectory $root -PassThru -WindowStyle Hidden -RedirectStandardOutput "$targetPath/server.log" -RedirectStandardError "$targetPath/server.err.log"
   }
-  $zotero = Start-Process "C:\Program Files\Zotero\zotero.exe" -ArgumentList @("-no-remote", "-profile", "$targetPath/profile", "-start-debugger-server", $DebuggerPort) -PassThru
+  $profilePath = Join-Path $targetPath "profile"
+  $zotero = Start-Process "C:\Program Files\Zotero\zotero.exe" -ArgumentList @("-no-remote", "-profile", ('"{0}"' -f $profilePath), "-start-debugger-server", $DebuggerPort) -PassThru -RedirectStandardOutput "$targetPath/zotero.out.log" -RedirectStandardError "$targetPath/zotero.err.log"
   foreach ($p in $ports) {
     if ($nativeEngine -and $p -eq $Port) { continue }
     $ready = $false

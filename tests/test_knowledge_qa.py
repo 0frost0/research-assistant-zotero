@@ -117,6 +117,27 @@ class EvidenceQATests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(result.claims)
                     self.assertTrue(result.gaps)
 
+    async def test_multi_claim_retry_resolves_local_sentences_and_rejects_any_unknown_reference(self):
+        from research_assistant.knowledge.qa import SentenceCorrection, ModelCaller, grounded_claims
+        evidence = [{"evidence_id": key, "title": "fixture", "page": 1, "quote": quote}
+                    for key, quote in [("E1", "First source sentence."), ("E2", "Other source sentence.")]]
+        payload = {"question": "Compare the methods", "evidence": evidence,
+                   "previous_feedback": [{"kind": "citation_mismatch"}]}
+        model = Mock()
+        with patch("research_assistant.agents.research_agent.build_chat_model", return_value=model):
+            reply = SentenceCorrection(claims=[
+                {"text": "two sources", "excerpt_ids": ["S1", "S2", "S2"]},
+                {"text": "bad reference", "excerpt_ids": ["S1", "S999"]},
+                {"text": "verbatim", "citations": [{"evidence_id": "E1", "quote": "source sentence"}]},
+            ])
+            model.with_structured_output.return_value.ainvoke = AsyncMock(return_value={"parsed": reply})
+            result, _ = await ModelCaller()("answer", payload, 45)
+        grounded = grounded_claims(result, evidence)
+        self.assertIs(model.with_structured_output.call_args.args[0], SentenceCorrection)
+        self.assertEqual([c["text"] for c in grounded], ["two sources", "verbatim"])
+        self.assertEqual([c["support_quote"] for c in grounded[0]["citations"]], [e["quote"] for e in evidence])
+        self.assertEqual(len(result.claims), 3)  # caller still sees invalid claims and records the gap
+
     async def test_only_supported_extras_can_be_dropped_without_marking_answer_incomplete(self):
         def two_claims(payload):
             draft = answer(payload)

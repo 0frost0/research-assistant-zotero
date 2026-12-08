@@ -5,6 +5,7 @@
 - 历史 `v0.1.0`、`v0.2.0` 保留公开 XPI 与校验和。`v0.3.0`–`v0.3.10` 标签提供清理后的插件源码和归档说明，同期后端快照缺失。
 - 2026-11-22：`v0.3.0`–`v0.3.13` 含内部 SSH 示例的 XPI 已撤下，原字节保存在本地。需要安装或升级请使用 [v0.3.14](https://github.com/0frost0/research-assistant-zotero/releases/tag/v0.3.14)。仓库历史重写后，旧收据中的 commit 和校验和用于核对当时的产物。
 - 原 `research` release 保留。它的 0.2.0 包与本地同版本包不同，`v0.2.0` 同时保留原发布包及命名为 `local-retained` 的变体，不覆盖历史。
+- `v0.3.15` 的工作台在当前 Zotero 实例打开 PDF 引文。同版本后端支持文本问答按原句编号补正；此项需要更新后端源码。原生点击验收的命令见[有据问答交付说明](../有据问答交付.md#从工作台复验-pdf-引文)。
 - `v0.3.11`：本次完整源码与后端修复、插件包、回归记录和实验统计。源码发布不自动部署服务；只更新 XPI 不会安装 Python 后端、模型或数据库。
 - 补充资产 `public-experiment-receipts.zip` 提供公开数据实验统计、指纹及合成记忆检索结果。可读副本位于 [artifacts](artifacts/)。
 - 归档工具：`scripts/archive_github_releases.py`。`prepare` 校验包 manifest、哈希和差异；`publish` 使用系统 Git 凭据，不写出密钥，不覆盖已有 release 资产。

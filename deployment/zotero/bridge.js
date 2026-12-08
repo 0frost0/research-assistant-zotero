@@ -367,6 +367,11 @@ var ResearchBridge = {
     if (typeof url !== "string" || !url.startsWith("zotero://")) {
       throw new Error("只允许打开 Zotero 内部来源链接。");
     }
+    const pane = Zotero.getMainWindow()?.ZoteroPane;
+    if (url.startsWith("zotero://open-pdf/") && pane?.loadURI) {
+      pane.loadURI(url);
+      return;
+    }
     Zotero.launchURL(url);
   },
   async exportBackup(window = Zotero.getMainWindow()) {

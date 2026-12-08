@@ -6,7 +6,7 @@ import os
 import re
 import time
 import uuid
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -70,20 +70,49 @@ class DefinitionCorrection(DefinitionResponse):
                      gaps=[self.missing] if self.missing.strip() else [], followup_query=self.followup_query)
 
 
-def definition_excerpts(evidence):
+class SentenceClaim(StrictModel):
+    text: str = Field(min_length=1, max_length=1200)
+    excerpt_ids: list[Annotated[str, Field(min_length=1, max_length=32)]] = Field(min_length=1, max_length=4)
+
+
+class SentenceCorrection(Draft):
+    claims: list[SentenceClaim | Claim] = Field(default_factory=list, max_length=6)
+
+    def resolve(self, excerpts):
+        claims = []
+        for claim in self.claims:
+            if isinstance(claim, Claim):
+                claims.append(claim)
+                continue
+            citations = []
+            for label in dict.fromkeys(claim.excerpt_ids):
+                selected = excerpts.get(label)
+                # An unresolved reference must fail the ordinary whole-claim check
+                # in both runtimes, including their same-evidence retry fallback.
+                citations.append(selected or Citation(evidence_id="", quote=label))
+            claims.append(Claim(text=claim.text, citations=citations))
+        return Draft(claims=claims, gaps=self.gaps, followup_query=self.followup_query)
+
+
+def source_excerpts(evidence):
     """Give a correction model addressable source sentences without rewriting them."""
     passages, citations = [], {}
     for item in evidence:
         choices = {}
+        unlabelled = []
         for sentence in re.split(r"(?<=[。！？])|(?<=[.!?])\s+", item["quote"]):
             sentence = sentence.strip()
             if len(normalized(sentence)) < 8 or len(sentence) > 1000:
+                if sentence:
+                    unlabelled.append(sentence)
                 continue
             label = f"S{len(citations) + 1}"
             choices[label] = sentence
             citations[label] = Citation(evidence_id=item["evidence_id"], quote=sentence)
         if choices:
-            passages.append({"title": item["title"], "page": item["page"], "excerpts": choices})
+            passages.append({"evidence_id": item["evidence_id"], "title": item["title"], "page": item["page"], "excerpts": choices})
+            if unlabelled:
+                passages[-1]["unlabelled"] = unlabelled
     return passages, citations
 
 
@@ -406,6 +435,8 @@ class ModelCaller:
         from research_assistant.agents.research_agent import build_chat_model
         from langchain_core.messages import HumanMessage, SystemMessage
         visual_inputs = payload.get("_visual_inputs", [])
+        original_evidence = payload.get("evidence", [])
+        correction_quotes = {}
         multimodal = payload.get("multimodal", False)
         if role == "answer":
             schema = MemoryDraft if payload.get("memory_mode") else MultimodalDraft if multimodal else Draft
@@ -415,8 +446,10 @@ class ModelCaller:
             "根据用户问题和提供的原文证据，用中文给出至多6条有依据的结论，每条只表达一个原子事实，只回答所问。每条必须引用证据ID和逐字原文摘录，"
             "保留否定、条件、单位及数字。不得将相关话题当作答案；资料不足则claims为空并说明gaps。"
             "对于包含多个子问的问题，分别回答所问各项。省略同段中没有被问到、也不影响答案成立的流程细节。"
+            "只问相对表现时，保留所问范围、指标和相对方向；未问的逐项数值、公式不构成缺口。明确索要数值或区间时必须给出对应数值。"
             "简单的定义或数值问题优先用一条直接结论。定义明确时无需补充诊断标准、各指南差异或列举每篇来源。"
             "若问题索要特定实验的指标、数值或条件，原文只涉及同名研究或另一指标时，claims留空，在gaps说明缺什么。"
+            "把通用规则和单次实验结果分别表述。规则适用于某实例、某指标排名第一或某条件成立，都需要该项的直接证据。拒答的gaps只说明所缺依据。"
             "不能用未提及某结果推出研究未测量它。引文选能支撑结论的连续短句，保留原文拼写、连字和断词符号。"
             "定义类问题优先给出证据明确支持的核心定义，不要求同时覆盖病因、诊断、治疗与预后；证据未覆盖的扩展内容不要附带生成。"
             "有缺口时提出一个保持原问题范围的检索词，可用英文术语，写入followup_query；充分时留空。若有previous_feedback，针对它纠正引用或删除无依据的附带信息。"
@@ -424,10 +457,12 @@ class ModelCaller:
             "先判断提供的证据是否真正覆盖用户问题的范围；仅主题相关、无法回答所问或问题要求的条件不在摘录中的，question_relevant必须为false。"
             "定义类问题只要求核心定义有据，不因未讨论用户没问的治疗或预后而判false；治疗试验或纳入标准不能自动代替疾病的通用定义。"
             "逐条检查claims的每一项事实是否被该条所引摘录全部支持，而非仅主题相关。不能从其他结论的摘录补证据。核对研究对象、条件、数字、单位、否定及因果强度。"
+            "结论中的最高、最低及其适用范围须逐一对应同一指标。仅有处理顺序或结果排序，不能证明处理前的排序或具体原因。"
             "每条分别返回两个独立布尔判断：supported表示摘录支持该事实；answers_question表示该事实直接回答用户明确问的一项，或是理解该答案不可缺的条件。"
             "若删去这条，所有子问仍可同样完整回答，且这条只介绍相邻流程、背景或其他指标，answers_question应为false，即使supported为true。"
             "有一条附带事实偏题时，单独判断其余结论及整组证据的范围。引文的source_title仅标识出处；方法、条件和结果仍须由该条摘录或所引图像支持。"
             "仅根据最终同时通过两项判断的结论填写remaining_gap，只记录用户明确问但还未答出的部分。所有子问已覆盖时留空，删去未问的背景不构成缺口。"
+            "只问相对表现时检查所问范围、指标和比较方向；无需逐项数值。索要数值或区间时仍须核对数值及对应条件。"
             "用户索要具体测量时，摘录只说明研究主题、提供其他指标或没有提及所问测量，不能作为该测量的回答。"
             "draft_gaps 是草稿提示的缺口，不是证据。若草稿称所问指标缺失，须在引文内找到该指标与数值的直接对应才能推翻这个缺口。"
             "用另一个指标纠正问题前提不算回答所问，answers_question=false；全组仅含这种替代时question_relevant=false。明确询问是否做过某测量时，原文明确的否定可回答。"
@@ -457,7 +492,7 @@ class ModelCaller:
                 "有 previous_feedback 时修正引文或结论。提供了核心定义时 missing 和 followup_query 留空。"
             )
             if payload.get("previous_feedback"):
-                passages, excerpt_map = definition_excerpts(payload["evidence"])
+                passages, excerpt_map = source_excerpts(payload["evidence"])
                 if passages:
                     schema = DefinitionCorrection
                     payload = {**payload, "evidence": passages}
@@ -478,6 +513,18 @@ class ModelCaller:
                 "conversation 仅用于理解当前追问中的指代，不是论文证据；只能依据 evidence 形成结论，"
                 "不得把历史回答或其中的常识当作新的事实。只回答当前 question。"
             )
+        if (role == "answer" and schema is Draft and
+                any(f.get("kind") == "citation_mismatch" for f in payload.get("previous_feedback", []))):
+            choices, correction_quotes = source_excerpts(payload["evidence"])
+            if choices:
+                schema = SentenceCorrection
+                # Keep passages that cannot be split into addressable sentences available verbatim.
+                by_id = {p["evidence_id"]: p for p in choices}
+                payload = {**payload, "evidence": [by_id.get(e["evidence_id"], e) for e in payload["evidence"]]}
+                instruction = ("用中文重新回答原问题，逐个覆盖有依据的子问，只写所问。每条claims填text和excerpt_ids，"
+                               "用一个或多个本轮原句编号（如S2）支持该条全部内容，不用重新抄写原句。"
+                               "仅当所需原文没有编号时才改填citations，给出evidence_id及连续逐字quote。"
+                               "conversation只用于理解指代。保留原句的对象、条件、数字和单位。只在明确子问未答时填写gaps与followup_query。")
         if multimodal:
             instruction += (
                 "输入图片以紧邻其前的 evidence_id 标识。图注、OCR/原文与像素是不同来源。"
@@ -485,6 +532,13 @@ class ModelCaller:
                 "observation 是模型对像素的观察，不是原文摘录，不得编造 quote。"
                 "仅可引用实际附带像素的图片ID；不得从图注假装读出像素。图像不清、坐标或单位不明时拒绝推断并说明缺口。"
                 "复核视觉结论时必须检查附带的同一图片及该结论引用的文字，不得用未引用上下文补证据。"
+            )
+        if (role in ("answer", "review") and not payload.get("memory_mode")
+                and re.search(r"相对|相比|优于|relative to|compared (?:with|to)", payload.get("question", ""), re.I)):
+            instruction += (
+                "本问包含相对表现比较。逐项回答比较方向，用连续上下文或多条引文同时支持实验范围和指标方向。"
+                "若用户只问方向，已覆盖全部所问方向时gaps、remaining_gap和followup_query均留空。"
+                "若还明确询问绝对值或区间，则按该子问核实；缺少对应依据时保留缺口。"
             )
         # Configure before client construction; model_copy would leave the SDK's
         # existing HTTP client using the old timeout.
@@ -539,12 +593,14 @@ class ModelCaller:
                                       else "schema_validation" if result.get("parsing_error") else "missing_structure")
         # Keep usage even when structured parsing failed.
         parsed = result.get("parsed")
-        if isinstance(parsed, DefinitionCorrection):
+        if isinstance(parsed, SentenceCorrection):
+            parsed = parsed.resolve(correction_quotes)
+        elif isinstance(parsed, DefinitionCorrection):
             parsed = parsed.resolve(excerpt_map)
         elif isinstance(parsed, DefinitionDraft):
             parsed = parsed.as_draft()
         if isinstance(parsed, Draft) and not payload.get("memory_mode"):
-            sources = {e["evidence_id"]: e["quote"] for e in payload.get("evidence", []) if isinstance(e.get("quote"), str)}
+            sources = {e["evidence_id"]: e["quote"] for e in original_evidence if isinstance(e.get("quote"), str)}
             for claim in parsed.claims:
                 for cite in claim.citations:
                     if isinstance(cite, Citation) and cite.evidence_id in sources:
@@ -861,7 +917,7 @@ class EvidenceQA:
                                            "elapsed_ms": round((time.monotonic() - stage) * 1000)})
                     if len(candidates) != len(draft.claims):
                         gaps = gaps + ["部分引文无效。"]
-                        feedback.append({"problem": "引用ID或逐字摘录无法匹配，请修正或删除该结论"})
+                        feedback.append({"kind": "citation_mismatch", "problem": "引用ID或逐字摘录无法匹配，请修正或删除该结论"})
                     status = "answered" if accepted and not gaps else "partial" if accepted else "no_evidence"
                     # A malformed citation in a retry cannot invalidate claims
                     # already verified against the exact same evidence.

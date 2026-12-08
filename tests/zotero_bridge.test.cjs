@@ -97,10 +97,14 @@ test("reader handler is cleaned up; workbench opens inside Zotero and is reused"
   assert.equal(events.filter(value => Array.isArray(value) && typeof value[0] === "string").length >= 3, true);
 });
 
-test("only Zotero source URLs can be opened", () => {
-  const { bridge, events } = fixture();
+test("open PDF links in the current Zotero instance when its pane is available", () => {
+  const { bridge, events, window } = fixture();
   bridge.openSource("zotero://open-pdf/library/items/ABC?page=2");
   assert.deepEqual(events.pop(), ["launch", "zotero://open-pdf/library/items/ABC?page=2"]);
+  window.ZoteroPane = {loadURI: url => events.push(["pane", url])};
+  const link = "zotero://open-pdf/groups/42/items/ABC?page=3";
+  bridge.openSource(link);
+  assert.deepEqual(events.pop(), ["pane", link]);
   assert.throws(() => bridge.openSource("https://example.invalid/"));
 });
 

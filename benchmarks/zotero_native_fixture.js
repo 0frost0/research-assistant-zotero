@@ -178,17 +178,19 @@ async function runNativeFixture() {
       await Zotero.Promise.delay(100);
     }
     result.qa_history_reopened = Boolean(doc.querySelector(".answer-claim"));
+    const pane = Zotero.getMainWindow().ZoteroPane;
+    const load = pane.loadURI;
     const launch = Zotero.launchURL;
     try {
-      Zotero.launchURL = url => { result.qa_source_url = url; };
+      pane.loadURI = Zotero.launchURL = url => { result.qa_source_url = url; };
       doc.querySelector(".answer-claim .source-button")?.click();
       const noteTitle = [...doc.querySelectorAll(".answer-section-title")]
         .find(node => node.textContent === "你的个人记录");
       const noteClaim = noteTitle?.nextElementSibling;
       const noteButtons = noteClaim ? [...noteClaim.querySelectorAll(".source-button")] : [];
-      Zotero.launchURL = url => { result.qa_note_source_url = url; };
+      pane.loadURI = Zotero.launchURL = url => { result.qa_note_source_url = url; };
       noteButtons[noteButtons.length - 1]?.click();
-    } finally { Zotero.launchURL = launch; }
+    } finally { pane.loadURI = load; Zotero.launchURL = launch; }
     const feedbackButton = doc.querySelector('.qa-feedback button[data-rating="helpful"]');
     result.qa_feedback_button = Boolean(feedbackButton);
     feedbackButton?.click();

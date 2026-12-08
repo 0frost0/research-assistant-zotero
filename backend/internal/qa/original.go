@@ -172,7 +172,7 @@ func (r *run) original(data, snapshot Object, ids []string, config Object) (Obje
 		}
 		if len(candidates) != len(array(draft["claims"])) {
 			gaps = append(gaps, "部分引文无效。")
-			feedback = append(feedback, Object{"problem": "引用ID或逐字摘录无法匹配，请修正或删除该结论"})
+			feedback = append(feedback, Object{"kind": "citation_mismatch", "problem": "引用ID或逐字摘录无法匹配，请修正或删除该结论"})
 		}
 		status = "no_evidence"
 		if len(accepted) > 0 {

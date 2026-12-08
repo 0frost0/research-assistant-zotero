@@ -3,9 +3,9 @@
     "research-assistant@local": {
       "updates": [
         {
-          "version": "0.3.14",
-          "update_link": "https://github.com/0frost0/research-assistant-zotero/releases/download/v0.3.14/research-assistant-0.3.14.xpi",
-          "update_hash": "sha256:abcb34db618388ec076c9de610427e67035450b15e38b2466ec9213f75d837f1",
+          "version": "0.3.15",
+          "update_link": "https://github.com/0frost0/research-assistant-zotero/releases/download/v0.3.15/research-assistant-0.3.15.xpi",
+          "update_hash": "sha256:fb432e10a522783ed951565dccd25c5e9b2ca2c1e3bcc26e3883a2a43510a57e",
           "applications": {
             "zotero": {
               "strict_min_version": "9.0",
